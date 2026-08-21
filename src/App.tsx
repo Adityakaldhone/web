@@ -298,14 +298,14 @@ export default function App() {
 
             <ul className="track-list">
               {tracks.map((track, i) => {
-                const active = i === player.currentTrackIndex
+                const active = track.id === player.currentTrack?.id
                 return (
-                  <li key={`${track.id}-${i}`}>
+                  <li key={track.id}>
                     <button
                       type="button"
                       className={`track ${active ? 'active' : ''}`}
                       onClick={() => {
-                        player.selectTrack(i)
+                        player.selectTrackById(track.id)
                         setPlaylistOpen(false)
                       }}
                     >

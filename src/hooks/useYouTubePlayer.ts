@@ -13,11 +13,11 @@ declare global {
           events?: {
             onReady?: (e: { target: YTPlayer }) => void
             onStateChange?: (e: { data: number; target: YTPlayer }) => void
-            onError?: () => void
+            onError?: (e: { data: number }) => void
           }
         },
       ) => YTPlayer
-      PlayerState: { ENDED: number; PLAYING: number; PAUSED: number; BUFFERING: number }
+      PlayerState: { ENDED: number; PLAYING: number; PAUSED: number; BUFFERING: number; CUED: number }
     }
     onYouTubeIframeAPIReady?: () => void
   }
@@ -32,6 +32,7 @@ type YTPlayer = {
   getCurrentTime: () => number
   getDuration: () => number
   getPlayerState: () => number
+  getVideoData?: () => { video_id?: string }
   unMute: () => void
   setVolume: (n: number) => void
   destroy: () => void
@@ -59,8 +60,12 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
   const tracksRef = useRef(tracks)
   const indexRef = useRef(0)
   const remixRef = useRef(false)
-  const wantPlayRef = useRef(false)
-  const trackIdRef = useRef<string | null>(tracks[0]?.id ?? null)
+  const playingIdRef = useRef<string | null>(null)
+  const skipTokenRef = useRef(0)
+
+  // Stable callbacks for the YT player (avoid remounting)
+  const nextRef = useRef<() => void>(() => {})
+  const onPlayingRef = useRef<() => void>(() => {})
 
   const [isReady, setIsReady] = useState(false)
   const [isPlaying, setIsPlaying] = useState(false)
@@ -71,66 +76,129 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
   const [duration, setDuration] = useState(tracks[0]?.duration ?? 0)
   const [isRemix, setIsRemix] = useState(false)
 
-  useEffect(() => {
-    trackIdRef.current = currentTrack?.id ?? null
-  }, [currentTrack])
-
+  // Keep queue in sync for next/prev — do NOT rewrite what's playing
+  // just because the filter changed.
   useEffect(() => {
     tracksRef.current = tracks
-    if (tracks.length === 0) {
+    if (!tracks.length) {
       indexRef.current = 0
       setCurrentTrackIndex(0)
-      setCurrentTrack(null)
-      setDuration(0)
       return
     }
 
-    const found = trackIdRef.current ? tracks.findIndex((t) => t.id === trackIdRef.current) : -1
-    const nextIndex = found >= 0 ? found : 0
-    indexRef.current = nextIndex
-    setCurrentTrackIndex(nextIndex)
-    setCurrentTrack(tracks[nextIndex])
-    setDuration(tracks[nextIndex].duration)
+    const id = playingIdRef.current
+    if (!id) {
+      return
+    }
+
+    const found = tracks.findIndex((t) => t.id === id)
+    if (found >= 0) {
+      indexRef.current = found
+      setCurrentTrackIndex(found)
+      setCurrentTrack(tracks[found])
+      return
+    }
+
+    // Current song isn't in this filter — keep audio, clear list highlight
+    setCurrentTrackIndex(-1)
   }, [tracks])
 
-  const playIndex = useCallback((index: number) => {
-    const list = tracksRef.current
-    if (!list.length) return
-    const next = ((index % list.length) + list.length) % list.length
-    indexRef.current = next
-    setCurrentTrackIndex(next)
-    const track = list[next]
+  const applyTrackState = useCallback((track: Track, index: number) => {
+    playingIdRef.current = track.id
+    indexRef.current = index
+    setCurrentTrackIndex(index)
     setCurrentTrack(track)
     setDuration(track.duration || 0)
     setCurrentTime(0)
-    setIsLoading(true)
-    wantPlayRef.current = true
-    const player = playerRef.current
-    if (!player) {
-      setIsPlaying(true)
-      return
-    }
-    try {
-      player.unMute()
-      player.setVolume(100)
-      player.loadVideoById(track.id)
-      player.playVideo()
-      setIsPlaying(true)
-    } catch {
-      setIsLoading(false)
-    }
   }, [])
+
+  const playTrack = useCallback(
+    (track: Track, index: number) => {
+      applyTrackState(track, index)
+      setIsLoading(true)
+      skipTokenRef.current += 1
+      const token = skipTokenRef.current
+
+      const player = playerRef.current
+      if (!player?.loadVideoById) {
+        setIsPlaying(true)
+        return
+      }
+
+      try {
+        player.unMute()
+        player.setVolume(100)
+        player.loadVideoById(track.id)
+        // Small delay helps YouTube apply the new id before play
+        window.setTimeout(() => {
+          if (token !== skipTokenRef.current) return
+          try {
+            player.playVideo()
+            setIsPlaying(true)
+          } catch {
+            setIsLoading(false)
+          }
+        }, 50)
+      } catch {
+        setIsLoading(false)
+      }
+    },
+    [applyTrackState],
+  )
+
+  const playIndex = useCallback(
+    (index: number) => {
+      const list = tracksRef.current
+      if (!list.length) return
+      const next = ((index % list.length) + list.length) % list.length
+      const track = list[next]
+      if (!track) return
+      playTrack(track, next)
+    },
+    [playTrack],
+  )
+
+  const selectTrack = useCallback(
+    (index: number) => {
+      const list = tracksRef.current
+      const track = list[index]
+      if (!track) return
+      playTrack(track, index)
+    },
+    [playTrack],
+  )
+
+  const selectTrackById = useCallback(
+    (id: string) => {
+      const list = tracksRef.current
+      const index = list.findIndex((t) => t.id === id)
+      if (index < 0) return
+      playTrack(list[index], index)
+    },
+    [playTrack],
+  )
 
   const next = useCallback(() => {
     const list = tracksRef.current
     if (!list.length) return
+
     if (remixRef.current && list.length > 1) {
       let n = Math.floor(Math.random() * list.length)
-      if (n === indexRef.current) n = (n + 1) % list.length
+      const currentId = playingIdRef.current
+      let guard = 0
+      while (list[n]?.id === currentId && guard < 8) {
+        n = Math.floor(Math.random() * list.length)
+        guard += 1
+      }
       playIndex(n)
       return
     }
-    playIndex(indexRef.current + 1)
+
+    // Advance from the currently playing id inside this queue
+    const currentId = playingIdRef.current
+    const at = currentId ? list.findIndex((t) => t.id === currentId) : indexRef.current
+    const from = at >= 0 ? at : 0
+    playIndex(from + 1)
   }, [playIndex])
 
   const previous = useCallback(() => {
@@ -139,16 +207,38 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
       setCurrentTime(0)
       return
     }
-    playIndex(indexRef.current - 1)
+    const list = tracksRef.current
+    const currentId = playingIdRef.current
+    const at = currentId ? list.findIndex((t) => t.id === currentId) : indexRef.current
+    const from = at >= 0 ? at : 0
+    playIndex(from - 1)
   }, [currentTime, playIndex])
+
+  nextRef.current = next
+  onPlayingRef.current = () => {
+    setIsPlaying(true)
+    setIsLoading(false)
+    // Confirm YT is on the track we asked for
+    try {
+      const data = playerRef.current?.getVideoData?.()
+      const videoId = data?.video_id
+      if (videoId && playingIdRef.current && videoId !== playingIdRef.current) {
+        playerRef.current?.loadVideoById(playingIdRef.current)
+        playerRef.current?.playVideo()
+      }
+    } catch {
+      /* ignore */
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
-    let poll: number | undefined
 
     loadYouTubeApi().then(() => {
       if (cancelled || !window.YT || playerRef.current) return
       const first = tracksRef.current[0]
+      if (first) playingIdRef.current = first.id
+
       playerRef.current = new window.YT.Player(elementId, {
         height: '0',
         width: '0',
@@ -166,28 +256,26 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
           onReady: (e) => {
             if (cancelled) return
             setIsReady(true)
-            if (first) {
-              e.target.cueVideoById(first.id)
-            }
+            if (first) e.target.cueVideoById(first.id)
             e.target.setVolume(100)
           },
           onStateChange: (e) => {
             const YT = window.YT
             if (!YT) return
             if (e.data === YT.PlayerState.PLAYING) {
-              setIsPlaying(true)
-              setIsLoading(false)
+              onPlayingRef.current()
             } else if (e.data === YT.PlayerState.PAUSED) {
               setIsPlaying(false)
             } else if (e.data === YT.PlayerState.BUFFERING) {
               setIsLoading(true)
             } else if (e.data === YT.PlayerState.ENDED) {
-              next()
+              nextRef.current()
             }
           },
           onError: () => {
             setIsLoading(false)
-            next()
+            // Skip broken embeds once — advance queue
+            window.setTimeout(() => nextRef.current(), 200)
           },
         },
       })
@@ -195,7 +283,6 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
 
     return () => {
       cancelled = true
-      if (poll) window.clearInterval(poll)
       try {
         playerRef.current?.destroy()
       } catch {
@@ -203,7 +290,7 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
       }
       playerRef.current = null
     }
-  }, [elementId, next])
+  }, [elementId])
 
   useEffect(() => {
     if (!isPlaying) return
@@ -224,28 +311,32 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
 
   const play = useCallback(() => {
     const player = playerRef.current
-    wantPlayRef.current = true
-    if (!player) {
-      setIsPlaying(true)
+    const track = currentTrack ?? tracksRef.current[indexRef.current]
+    if (!track) return
+
+    // Always ensure the loaded video matches the selected track
+    if (playingIdRef.current !== track.id || !player) {
+      const index = tracksRef.current.findIndex((t) => t.id === track.id)
+      playTrack(track, index >= 0 ? index : 0)
       return
     }
+
     try {
       player.unMute()
       player.setVolume(100)
       const state = player.getPlayerState?.() ?? -1
-      if (state === -1 || state === 5) {
-        const track = tracksRef.current[indexRef.current]
-        if (track) player.loadVideoById(track.id)
+      const videoId = player.getVideoData?.()?.video_id
+      if (videoId !== track.id || state === -1 || state === 5) {
+        player.loadVideoById(track.id)
       }
       player.playVideo()
       setIsPlaying(true)
     } catch {
       /* ignore */
     }
-  }, [])
+  }, [currentTrack, playTrack])
 
   const pause = useCallback(() => {
-    wantPlayRef.current = false
     try {
       playerRef.current?.pauseVideo()
       setIsPlaying(false)
@@ -267,13 +358,6 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
       /* ignore */
     }
   }, [])
-
-  const selectTrack = useCallback(
-    (index: number) => {
-      playIndex(index)
-    },
-    [playIndex],
-  )
 
   const toggleRemix = useCallback(() => {
     setIsRemix((v) => {
@@ -298,6 +382,7 @@ export function useYouTubePlayer(elementId: string, tracks: Track[]) {
     previous,
     seekTo,
     selectTrack,
+    selectTrackById,
     toggleRemix,
   }
 }
